@@ -33,7 +33,7 @@ tokio = { version = "1.52", features = [
 derive_more = { version = "2.1.1", features = ["display", "error", "from"] }
 # MPMS that only one consumer sees each message & async
 async-channel = "2.5"
-prometheus-client = "0.25.0"
+prometheus-client = "0.26.0"
 axum = { version = "0.8.9", default-features = false, features = [
   "matched-path",
   "original-uri",
