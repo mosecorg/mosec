@@ -1,21 +1,22 @@
 name: Label
 on:
-  pull_request_target: # zizmor: ignore[dangerous-triggers] label-only job; no PR code or checkout is executed
-    types: [opened, edited]
+  workflow_run: # zizmor: ignore[dangerous-triggers] label-only job; no PR code, checkout, or artifacts are used
+    workflows: [Label trigger]
+    types: [completed]
 
 # make sure you have the following labels:
 #   [documentation, enhancement, bug_fix, refactoring, chore]
 jobs:
   pr_label:
     name: PR label
+    if: ${{ github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.pull_requests[0].number != '' }}
     permissions:
       pull-requests: write
-      contents: read
     runs-on: ubuntu-latest
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
-      PR: ${{ github.event.number }}
+      PR: ${{ github.event.workflow_run.pull_requests[0].number }}
     steps:
       - run: gh pr edit "$PR" --remove-label documentation --remove-label enhancement --remove-label bug_fix --remove-label refactoring --remove-label chore
       - run: gh pr edit "$PR" --add-label documentation
