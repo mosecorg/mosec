@@ -106,7 +106,7 @@ typ = "typ"
 
 [dependency-groups]
 doc = [
-  "furo>=2022.12.7",
+  "furo>=2022.12.7 ; python_full_version >= '3.11.5'",
   "myst-parser>=0.18",
   "sphinx>=7.4.7",
   "sphinx-autodoc-typehints>=1.22",
