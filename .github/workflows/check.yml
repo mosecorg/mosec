@@ -65,11 +65,10 @@ jobs:
 
   test:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13", "3.14", "3.14t", "3.15", "3.15t"]
         os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15-intel, macos-latest]
 
     steps:
@@ -80,7 +79,8 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
-          python-version: ${{ matrix.python-version }}
+      - name: Install Python versions
+        run: uv python install 3.11 3.12 3.13 3.14 3.14t 3.15 3.15t
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
@@ -89,18 +89,28 @@ jobs:
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         with:
           version: "v0.14.0"
-      - name: Install components
-        run: make install
-      - name: Test unit
-        run: make test_unit
+      - name: Test Rust
+        run: cargo test -vv
       - name: Test loom
         run: make test_loom
-      - name: Test
-        run: make test
+      - name: Test Python versions
+        run: |
+          for version in 3.11 3.12 3.13 3.14 3.14t 3.15 3.15t; do
+            echo "::group::Test Python $version"
+            rm -rf .venv
+            uv venv --python "$version"
+            uv sync --all-groups --all-extras
+            uv run -- pytest -vv -s tests/test_log.py tests/test_protocol.py tests/test_coordinator.py
+            uv run -- pytest tests -vv -s -m "not shm"
+            echo "::endgroup::"
+          done
       - name: Test shm in Linux
         # pyarrow < 12 only provides wheels for Python 3.11 among supported versions
-        if: ${{ startsWith(matrix.os, 'ubuntu') && matrix.python-version == '3.11' }}
+        if: ${{ startsWith(matrix.os, 'ubuntu') }}
         run: |
+          rm -rf .venv
+          uv venv --python 3.11
+          uv sync --all-groups --all-extras
           docker run --rm -d --name redis -p 6379:6379 redis
           make test_shm
           docker stop redis
