@@ -32,8 +32,8 @@ use axum::Router;
 use axum::response::Redirect;
 use axum::routing::{get, post};
 use log::{debug, info, warn};
-use logforth::append;
-use logforth::record::{Level, LevelFilter};
+use logforth::filter::LevelFilter;
+use logforth::record::Level;
 use tokio::signal::unix::{SignalKind, signal};
 use tower::ServiceBuilder;
 use tower_http::compression::CompressionLayer;
@@ -141,12 +141,10 @@ fn main() {
 
     if conf.log_level == "debug" {
         // use colorful log for debug
-        logforth::starter_log::builder()
-            .dispatch(|d| {
-                d.filter(LevelFilter::MoreSevereEqual(Level::Debug))
-                    .append(append::Stderr::default().with_layout(ColoredLayout))
-            })
-            .apply();
+        logforth::starter_log::stderr()
+            .filter(LevelFilter::MoreSevereEqual(Level::Debug))
+            .layout(ColoredLayout)
+            .install();
     } else {
         // use JSON format for production
         let level_filter =
@@ -155,12 +153,10 @@ fn main() {
                 "warning" => Level::Warn,
                 _ => Level::Info,
             });
-        logforth::starter_log::builder()
-            .dispatch(|d| {
-                d.filter(level_filter)
-                    .append(append::Stderr::default().with_layout(JsonLayout))
-            })
-            .apply();
+        logforth::starter_log::stderr()
+            .filter(level_filter)
+            .layout(JsonLayout)
+            .install();
     }
 
     debug!(conf:?; "parse service arguments");
