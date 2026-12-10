@@ -33,7 +33,6 @@ use axum::response::Redirect;
 use axum::routing::{get, post};
 use log::{debug, info, warn};
 use logforth::filter::LevelFilter;
-use logforth::layout::text::TextLayout;
 use logforth::record::Level;
 use tokio::signal::unix::{SignalKind, signal};
 use tower::ServiceBuilder;
@@ -42,7 +41,7 @@ use tower_http::decompression::RequestDecompressionLayer;
 use tower_http::services::ServeFile;
 
 use crate::config::Config;
-use crate::layouts::JsonLayout;
+use crate::layouts::{ColoredLayout, JsonLayout};
 use crate::metrics::{METRICS, Metrics};
 use crate::routes::{AppState, index, inference, metrics, sse_inference};
 use crate::tasks::{TASK_MANAGER, TaskManager};
@@ -144,7 +143,7 @@ fn main() {
         // use colorful log for debug
         logforth::starter_log::stderr()
             .filter(LevelFilter::MoreSevereEqual(Level::Debug))
-            .layout(TextLayout::new().utc().color(true))
+            .layout(ColoredLayout)
             .install();
     } else {
         // use JSON format for production

@@ -1,9 +1,69 @@
 use logforth::diagnostic::Diagnostic;
 use logforth::kv::{KeyView, ValueView, Visitor};
-use logforth::record::Record;
+use logforth::layout::text::anstyle::{AnsiColor, Color, Style};
+use logforth::layout::text::color;
+use logforth::record::{Level, Record};
 use logforth_core::error::Error;
 use serde::Serialize;
 use serde_json::Map;
+
+#[derive(Debug)]
+pub(crate) struct ColoredLayout;
+
+impl logforth::layout::Layout for ColoredLayout {
+    fn format(
+        &self,
+        record: &Record,
+        diags: &dyn Diagnostic,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let ts = jiff::Timestamp::try_from(record.time()).unwrap();
+        let color = match record.level() {
+            Level::Fatal | Level::Fatal2 | Level::Fatal3 | Level::Fatal4 => AnsiColor::BrightRed,
+            Level::Error | Level::Error2 | Level::Error3 | Level::Error4 => AnsiColor::Red,
+            Level::Warn | Level::Warn2 | Level::Warn3 | Level::Warn4 => AnsiColor::Yellow,
+            Level::Info | Level::Info2 | Level::Info3 | Level::Info4 => AnsiColor::Green,
+            Level::Debug | Level::Debug2 | Level::Debug3 | Level::Debug4 => AnsiColor::Blue,
+            Level::Trace | Level::Trace2 | Level::Trace3 | Level::Trace4 => AnsiColor::Magenta,
+        };
+        let style = if color::stderr() {
+            Style::new().fg_color(Some(Color::Ansi(color)))
+        } else {
+            Style::new()
+        };
+        let target = record.module_path().unwrap_or_default();
+        let line = record.line().unwrap_or_default();
+        let message = record.payload();
+
+        struct KvWriter(String);
+
+        impl Visitor for KvWriter {
+            fn visit(&mut self, key: KeyView, value: ValueView) -> Result<(), Error> {
+                use std::fmt::Write;
+                match value {
+                    ValueView::BorrowedStr(value) | ValueView::StaticStr(value) => {
+                        write!(&mut self.0, " {key}={value:?}").unwrap()
+                    }
+                    ValueView::Debug(_) => {
+                        write!(&mut self.0, " {key}={:?}", value.to_string()).unwrap()
+                    }
+                    _ => write!(&mut self.0, " {key}={value}").unwrap(),
+                }
+                Ok(())
+            }
+        }
+
+        let level = record.level().name();
+        let mut visitor = KvWriter(format!(
+            "{ts:.6} {style}{level:>6}{style:#} {target}:{line} {message}"
+        ));
+        record.key_values().visit(&mut visitor)?;
+        diags.visit(&mut visitor)?;
+
+        buf.extend_from_slice(visitor.0.as_bytes());
+        Ok(())
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct JsonLayout;
