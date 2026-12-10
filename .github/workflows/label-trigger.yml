@@ -1,0 +1,14 @@
+name: Label trigger
+
+on:
+  pull_request:
+    types: [opened, edited]
+
+permissions: {}
+
+jobs:
+  trigger:
+    name: Trigger PR labeling
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Pull request event received."

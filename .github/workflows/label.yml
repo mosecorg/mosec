@@ -1,30 +1,34 @@
 name: Label
 on:
-  pull_request_target: # zizmor: ignore[dangerous-triggers] label-only job; no PR code or checkout is executed
-    types: [opened, edited]
+  workflow_run: # zizmor: ignore[dangerous-triggers] label-only job; no PR code, checkout, or artifacts are used
+    workflows: [Label trigger]
+    types: [completed]
 
 # make sure you have the following labels:
 #   [documentation, enhancement, bug_fix, refactoring, chore]
 jobs:
   pr_label:
     name: PR label
+    if: ${{ github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.pull_requests[0].number != '' }}
     permissions:
       pull-requests: write
-      contents: read
     runs-on: ubuntu-latest
     env:
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
-      PR: ${{ github.event.number }}
+      PR: ${{ github.event.workflow_run.pull_requests[0].number }}
     steps:
+      - name: Get PR title
+        id: pr
+        run: echo "title=$(gh pr view "$PR" --json title --jq .title)" >> "$GITHUB_OUTPUT"
       - run: gh pr edit "$PR" --remove-label documentation --remove-label enhancement --remove-label bug_fix --remove-label refactoring --remove-label chore
       - run: gh pr edit "$PR" --add-label documentation
-        if: ${{ startsWith(github.event.pull_request.title, 'doc') }}
+        if: ${{ startsWith(steps.pr.outputs.title, 'doc') }}
       - run: gh pr edit "$PR" --add-label enhancement
-        if: ${{ startsWith(github.event.pull_request.title, 'feat') }}
+        if: ${{ startsWith(steps.pr.outputs.title, 'feat') }}
       - run: gh pr edit "$PR" --add-label bug_fix
-        if: ${{ startsWith(github.event.pull_request.title, 'fix') }}
+        if: ${{ startsWith(steps.pr.outputs.title, 'fix') }}
       - run: gh pr edit "$PR" --add-label refactoring
-        if: ${{ startsWith(github.event.pull_request.title, 'refact') }}
+        if: ${{ startsWith(steps.pr.outputs.title, 'refact') }}
       - run: gh pr edit "$PR" --add-label chore
-        if: ${{ startsWith(github.event.pull_request.title, 'chore') }}
+        if: ${{ startsWith(steps.pr.outputs.title, 'chore') }}
