@@ -22,36 +22,34 @@ use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
 use prometheus_client::registry::Registry;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-pub struct CodeLabel {
+pub(crate) struct CodeLabel {
     pub code: u16,
     pub endpoint: String,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-pub struct StageConnectionLabel {
+pub(crate) struct StageConnectionLabel {
     pub stage: String,
     pub connection: String,
 }
 
-#[derive(Debug)]
+#[derive(Clone)]
+pub(crate) struct Buckets(f64, u16);
+
+impl MetricConstructor<Histogram> for Buckets {
+    fn new_metric(&self) -> Histogram {
+        Histogram::new(exponential_buckets(self.0, 2.0, self.1))
+    }
+}
+
 pub(crate) struct Metrics {
     pub(crate) throughput: Family<CodeLabel, Counter>,
-    pub(crate) duration: Family<StageConnectionLabel, Histogram, CustomHistogramBuilder>,
-    pub(crate) batch_size: Family<StageConnectionLabel, Histogram>,
-    pub(crate) batch_duration: Family<StageConnectionLabel, Histogram>,
+    pub(crate) duration: Family<StageConnectionLabel, Histogram, Buckets>,
+    pub(crate) total_duration: Histogram,
+    pub(crate) batch_size: Family<StageConnectionLabel, Histogram, Buckets>,
+    pub(crate) batch_duration: Family<StageConnectionLabel, Histogram, Buckets>,
     pub(crate) remaining_task: Gauge,
-}
-
-#[derive(Clone)]
-pub(crate) struct CustomHistogramBuilder {
-    length: u16,
-}
-
-impl MetricConstructor<Histogram> for CustomHistogramBuilder {
-    fn new_metric(&self) -> Histogram {
-        // When a new histogram is created, this function will be called.
-        Histogram::new(exponential_buckets(1e-3f64, 2f64, self.length))
-    }
+    pub(crate) registry: Registry,
 }
 
 impl Metrics {
@@ -59,65 +57,60 @@ impl Metrics {
         METRICS.get().expect("Metrics is not initialized")
     }
 
-    pub(crate) fn new(timeout: u64) -> Self {
-        let builder = CustomHistogramBuilder {
-            length: (timeout as f64).log2().ceil() as u16 + 1,
-        };
-        Self {
-            throughput: Family::<CodeLabel, Counter>::default(),
-            duration:
-                Family::<StageConnectionLabel, Histogram, CustomHistogramBuilder>::new_with_constructor(
-                    builder,
-                ), // 1ms ~ 4.096s (default)
-            batch_size: Family::<StageConnectionLabel, Histogram>::new_with_constructor(|| {
-                Histogram::new(exponential_buckets(1f64, 2f64, 10)) // 1 ~ 512
-            }),
-            batch_duration: Family::<StageConnectionLabel, Histogram>::new_with_constructor(|| {
-                Histogram::new(exponential_buckets(1e-3f64, 2f64, 13)) // 1ms ~ 4.096s
-            }),
-            remaining_task: Gauge::default(),
-        }
-    }
-
     pub(crate) fn init_with_namespace(namespace: &str, timeout: u64) -> Self {
-        DURATION_LABEL
-            .set(StageConnectionLabel {
-                stage: "total".to_string(),
-                connection: "total".to_string(),
-            })
-            .unwrap();
-        let mut registry = <Registry>::default();
-        let metrics = Metrics::new(timeout);
-        registry.register(
-            format!("{namespace}_throughput"),
+        let len = (timeout as f64).log2().ceil() as u16 + 1;
+        let throughput = Family::default();
+        let duration = Family::new_with_constructor(Buckets(1e-3, len));
+        let lbl = StageConnectionLabel {
+            stage: "total".into(),
+            connection: "total".into(),
+        };
+        let total_duration = duration.get_or_create(&lbl).clone();
+        let batch_size = Family::new_with_constructor(Buckets(1.0, 10));
+        let batch_duration = Family::new_with_constructor(Buckets(1e-3, 13));
+        let remaining_task = Gauge::default();
+
+        let mut registry = Registry::default();
+        macro_rules! reg {
+            ($k:expr, $h:expr, $m:expr) => {
+                registry.register(format!("{namespace}_{}", $k), $h, $m.clone());
+            };
+        }
+        reg!(
+            "throughput",
             "service inference endpoint throughput",
-            metrics.throughput.clone(),
+            throughput
         );
-        registry.register(
-            format!("{namespace}_process_duration_second"),
+        reg!(
+            "process_duration_second",
             "process duration for each connection in each stage",
-            metrics.duration.clone(),
+            duration
         );
-        registry.register(
-            format!("{namespace}_batch_size"),
+        reg!(
+            "batch_size",
             "batch size for each connection in each stage",
-            metrics.batch_size.clone(),
+            batch_size
         );
-        registry.register(
-            format!("{namespace}_batch_duration_second"),
+        reg!(
+            "batch_duration_second",
             "dynamic batching duration for each connection in each stage",
-            metrics.batch_duration.clone(),
+            batch_duration
         );
-        registry.register(
-            format!("{namespace}_remaining_task"),
+        reg!(
+            "remaining_task",
             "remaining tasks for the whole service",
-            metrics.remaining_task.clone(),
+            remaining_task
         );
-        REGISTRY.set(registry).unwrap();
-        metrics
+        Self {
+            throughput,
+            duration,
+            total_duration,
+            batch_size,
+            batch_duration,
+            remaining_task,
+            registry,
+        }
     }
 }
 
 pub(crate) static METRICS: OnceLock<Metrics> = OnceLock::new();
-pub(crate) static REGISTRY: OnceLock<Registry> = OnceLock::new();
-pub(crate) static DURATION_LABEL: OnceLock<StageConnectionLabel> = OnceLock::new();

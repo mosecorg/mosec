@@ -15,26 +15,29 @@
 #![forbid(unsafe_code)]
 
 mod config;
-mod errors;
 mod layouts;
 mod metrics;
 mod protocol;
 mod routes;
-mod sync;
 mod tasks;
 
+use std::collections::HashMap;
 use std::env;
 use std::fs::read_to_string;
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use axum::Router;
+use axum::http::HeaderValue;
 use axum::response::Redirect;
 use axum::routing::{get, post};
 use log::{debug, info, warn};
 use logforth::filter::LevelFilter;
 use logforth::record::Level;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::Barrier;
 use tower::ServiceBuilder;
 use tower_http::compression::CompressionLayer;
 use tower_http::decompression::RequestDecompressionLayer;
@@ -43,10 +46,11 @@ use tower_http::services::ServeFile;
 use crate::config::Config;
 use crate::layouts::{ColoredLayout, JsonLayout};
 use crate::metrics::{METRICS, Metrics};
-use crate::routes::{AppState, index, inference, metrics, sse_inference};
-use crate::tasks::{TASK_MANAGER, TaskManager};
+use crate::protocol::communicate;
+use crate::routes::{RouteState, index, inference, metrics, sse_inference};
+use crate::tasks::{ShutdownState, Task};
 
-async fn shutdown_signal() {
+async fn shutdown_signal(shutdown: &'static ShutdownState, timeout: Duration) {
     let mut interrupt = signal(SignalKind::interrupt()).unwrap();
     let mut terminate = signal(SignalKind::terminate()).unwrap();
     loop {
@@ -58,8 +62,7 @@ async fn shutdown_signal() {
             },
             _ = terminate.recv() => {
                 info!("service received terminate signal");
-                let task_manager = TaskManager::global();
-                task_manager.shutdown().await;
+                shutdown.shutdown(timeout).await;
                 info!("service shutdown complete");
                 break;
             },
@@ -81,14 +84,26 @@ async fn run(conf: &Config, config_dir: &Path) {
     }
 
     let metrics_instance = Metrics::init_with_namespace(&conf.namespace, conf.timeout);
-    METRICS.set(metrics_instance).unwrap();
-    let mut task_manager = TaskManager::new(conf.timeout);
-    let barrier = task_manager.init_from_config(conf);
-    TASK_MANAGER.set(task_manager).unwrap();
+    METRICS.set(metrics_instance).ok().unwrap();
 
-    let app_state = AppState {
-        max_request_size: conf.max_request_size,
-    };
+    let timeout = Duration::from_millis(conf.timeout);
+    let shutdown: &'static ShutdownState = Box::leak(Box::new(ShutdownState::new()));
+    let barrier = Arc::new(Barrier::new(conf.runtimes.len() + 1));
+    let socket_dir = Path::new(&conf.path);
+    let mut senders = HashMap::new();
+    for rt in &conf.runtimes {
+        let (tx, rx) = async_channel::bounded::<Task>(conf.capacity);
+        senders.insert(rt.worker.as_str(), tx);
+        tokio::spawn(communicate(
+            socket_dir.join(format!("ipc_{}.socket", rt.worker)),
+            rt.max_batch_size,
+            Duration::from_millis(rt.max_wait_time),
+            rt.worker.clone(),
+            rx,
+            Arc::clone(&barrier),
+        ));
+    }
+
     let mut router = Router::new()
         .route_service("/openapi/metadata.json", ServeFile::new(metadata))
         .route(
@@ -96,15 +111,33 @@ async fn run(conf: &Config, config_dir: &Path) {
             get(|| async { Redirect::temporary("/openapi/swagger/") }),
         )
         .route_service("/openapi/swagger/", ServeFile::new(swagger))
-        .route("/", get(index))
-        .route("/metrics", get(metrics));
+        .route("/", get(index).with_state(shutdown))
+        .route("/metrics", get(metrics).with_state(shutdown));
 
     for route in &conf.routes {
-        if route.is_sse {
-            router = router.route(&route.endpoint, post(sse_inference));
+        let v: Vec<_> = route
+            .workers
+            .iter()
+            .map(|w| senders[w.as_str()].clone())
+            .collect();
+        let s: &'static str = Box::leak(route.mime.clone().into_boxed_str());
+        let ok = HeaderValue::from_str(s).is_ok();
+        let mime = HeaderValue::from_static(if ok { s } else { "application/json" });
+        let state: &'static RouteState = Box::leak(Box::new(RouteState {
+            endpoint: route.endpoint.clone(),
+            mime,
+            stages: Box::leak(v.into_boxed_slice()),
+            max_request_size: conf.max_request_size,
+            timeout,
+            shutdown,
+            ok_counter: OnceLock::new(),
+        }));
+        let handler = if route.is_sse {
+            post(sse_inference).with_state(state)
         } else {
-            router = router.route(&route.endpoint, post(inference));
-        }
+            post(inference).with_state(state)
+        };
+        router = router.route(&route.endpoint, handler);
     }
 
     if conf.compression {
@@ -115,21 +148,18 @@ async fn run(conf: &Config, config_dir: &Path) {
         );
     }
 
-    let router = router.with_state(app_state);
-
     // wait until each stage has at least one worker alive
     barrier.wait().await;
     let addr: SocketAddr = format!("{}:{}", conf.address, conf.port).parse().unwrap();
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     info!(addr:?; "http service is running");
     axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown_signal(shutdown, timeout))
         .await
         .unwrap();
 }
 
 fn main() {
-    // let opts: Opts = argh::from_env();
     let cmd_args: Vec<String> = env::args().collect();
     if cmd_args.len() != 2 {
         println!("expect one argument as the config path but got {cmd_args:?}");
