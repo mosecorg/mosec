@@ -23,71 +23,47 @@ mod tasks;
 
 use std::collections::HashMap;
 use std::env;
-use std::fs::read_to_string;
+use std::fs::{read, read_to_string};
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use axum::Router;
-use axum::http::HeaderValue;
-use axum::response::Redirect;
-use axum::routing::{get, post};
-use log::{debug, info, warn};
+use bytes::Bytes;
+use http::HeaderValue;
+use hyper::server::conn::{http1, http2};
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::graceful::GracefulShutdown;
+use log::{debug, error, info, warn};
 use logforth::filter::LevelFilter;
 use logforth::record::Level;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Barrier;
-use tower::ServiceBuilder;
-use tower_http::compression::CompressionLayer;
-use tower_http::decompression::RequestDecompressionLayer;
-use tower_http::services::ServeFile;
 
 use crate::config::Config;
 use crate::layouts::{ColoredLayout, JsonLayout};
 use crate::metrics::{METRICS, Metrics};
 use crate::protocol::communicate;
-use crate::routes::{RouteState, index, inference, metrics, sse_inference};
+use crate::routes::{App, RouteState, handle};
 use crate::tasks::{ShutdownState, Task};
-
-async fn shutdown_signal(shutdown: &'static ShutdownState, timeout: Duration) {
-    let mut interrupt = signal(SignalKind::interrupt()).unwrap();
-    let mut terminate = signal(SignalKind::terminate()).unwrap();
-    loop {
-        tokio::select! {
-            _ = interrupt.recv() => {
-                info!("service received interrupt signal, will ignore it here \
-                    since it should be controlled by the main process (send SIGTERM \
-                    to `mosec` if you really want to kill it manually)");
-            },
-            _ = terminate.recv() => {
-                info!("service received terminate signal");
-                shutdown.shutdown(timeout).await;
-                info!("service shutdown complete");
-                break;
-            },
-        }
-    }
-}
-
-const OPENAPI_METADATA_FILE: &str = "openapi-metadata.json";
-const OPENAPI_SWAGGER_FILE: &str = "openapi-swagger.html";
 
 #[tokio::main]
 async fn run(conf: &Config, config_dir: &Path) {
-    let metadata = config_dir.join(OPENAPI_METADATA_FILE);
-    let swagger = config_dir.join(OPENAPI_SWAGGER_FILE);
-    for artifact in [&metadata, &swagger] {
-        if !artifact.exists() {
+    let load = |name: &str| {
+        let artifact = config_dir.join(name);
+        read(&artifact).map(Bytes::from).ok().or_else(|| {
             warn!(artifact:?; "openapi artifact not found, its endpoint will return 404");
-        }
-    }
+            None
+        })
+    };
 
-    let metrics_instance = Metrics::init_with_namespace(&conf.namespace, conf.timeout);
-    METRICS.set(metrics_instance).ok().unwrap();
+    METRICS
+        .set(Metrics::init_with_namespace(&conf.namespace, conf.timeout))
+        .ok()
+        .unwrap();
 
     let timeout = Duration::from_millis(conf.timeout);
-    let shutdown: &'static ShutdownState = Box::leak(Box::new(ShutdownState::new()));
     let barrier = Arc::new(Barrier::new(conf.runtimes.len() + 1));
     let socket_dir = Path::new(&conf.path);
     let mut senders = HashMap::new();
@@ -104,59 +80,81 @@ async fn run(conf: &Config, config_dir: &Path) {
         ));
     }
 
-    let mut router = Router::new()
-        .route_service("/openapi/metadata.json", ServeFile::new(metadata))
-        .route(
-            "/openapi/swagger",
-            get(|| async { Redirect::temporary("/openapi/swagger/") }),
-        )
-        .route_service("/openapi/swagger/", ServeFile::new(swagger))
-        .route("/", get(index).with_state(shutdown))
-        .route("/metrics", get(metrics).with_state(shutdown));
+    let routes = conf
+        .routes
+        .iter()
+        .map(|route| {
+            let v: Vec<_> = route
+                .workers
+                .iter()
+                .map(|w| senders[w.as_str()].clone())
+                .collect();
+            let s: &'static str = Box::leak(route.mime.clone().into_boxed_str());
+            let ok = HeaderValue::from_str(s).is_ok();
+            RouteState {
+                endpoint: route.endpoint.clone(),
+                mime: HeaderValue::from_static(if ok { s } else { "application/json" }),
+                is_sse: route.is_sse,
+                stages: Box::leak(v.into_boxed_slice()),
+                ok_counter: OnceLock::new(),
+            }
+        })
+        .collect();
 
-    for route in &conf.routes {
-        let v: Vec<_> = route
-            .workers
-            .iter()
-            .map(|w| senders[w.as_str()].clone())
-            .collect();
-        let s: &'static str = Box::leak(route.mime.clone().into_boxed_str());
-        let ok = HeaderValue::from_str(s).is_ok();
-        let mime = HeaderValue::from_static(if ok { s } else { "application/json" });
-        let state: &'static RouteState = Box::leak(Box::new(RouteState {
-            endpoint: route.endpoint.clone(),
-            mime,
-            stages: Box::leak(v.into_boxed_slice()),
-            max_request_size: conf.max_request_size,
-            timeout,
-            shutdown,
-            ok_counter: OnceLock::new(),
-        }));
-        let handler = if route.is_sse {
-            post(sse_inference).with_state(state)
-        } else {
-            post(inference).with_state(state)
-        };
-        router = router.route(&route.endpoint, handler);
-    }
+    let app: &'static App = Box::leak(Box::new(App {
+        routes,
+        max_req: conf.max_request_size,
+        timeout,
+        compression: conf.compression,
+        meta: load("openapi-metadata.json"),
+        html: load("openapi-swagger.html"),
+        shutdown: ShutdownState::new(),
+    }));
 
-    if conf.compression {
-        router = router.layer(
-            ServiceBuilder::new()
-                .layer(RequestDecompressionLayer::new())
-                .layer(CompressionLayer::new()),
-        );
-    }
-
-    // wait until each stage has at least one worker alive
+    // Wait until each stage has at least one worker alive.
     barrier.wait().await;
     let addr: SocketAddr = format!("{}:{}", conf.address, conf.port).parse().unwrap();
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     info!(addr:?; "http service is running");
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal(shutdown, timeout))
-        .await
-        .unwrap();
+
+    let graceful = GracefulShutdown::new();
+    let mut interrupt = signal(SignalKind::interrupt()).unwrap();
+    let mut terminate = signal(SignalKind::terminate()).unwrap();
+    loop {
+        tokio::select! {
+            _ = interrupt.recv() => {
+                info!("service received interrupt signal, will ignore it here \
+                    since it should be controlled by the main process (send SIGTERM \
+                    to `mosec` if you really want to kill it manually)");
+            }
+            _ = terminate.recv() => {
+                info!("service received terminate signal");
+                app.shutdown.shutdown(timeout).await;
+                break;
+            }
+            res = listener.accept() => match res {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nodelay(true);
+                    let w = graceful.watcher();
+                    tokio::spawn(async move {
+                        let mut p = [0u8; 4];
+                        let h2 = stream.peek(&mut p).await.is_ok_and(|n| n >= 4 && &p == b"PRI ");
+                        let timer = Arc::new(Mutex::new(None));
+                        let svc = service_fn(move |req| handle(app, req, Arc::clone(&timer)));
+                        let io = TokioIo::new(stream);
+                        if h2 {
+                            let _ = w.watch(http2::Builder::new(TokioExecutor::new()).serve_connection(io, svc)).await;
+                        } else {
+                            let _ = w.watch(http1::Builder::new().pipeline_flush(true).serve_connection(io, svc)).await;
+                        }
+                    });
+                }
+                Err(err) => error!(err:%; "tcp accept error"),
+            }
+        }
+    }
+    let _ = tokio::time::timeout(timeout, graceful.shutdown()).await;
+    info!("service shutdown complete");
 }
 
 fn main() {
