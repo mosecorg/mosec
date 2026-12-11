@@ -12,47 +12,84 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::OnceLock;
+use std::convert::Infallible;
+use std::io::{Read, Write};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use async_channel::Sender;
-use axum::body::{Body, to_bytes};
-use axum::extract::State;
-use axum::http::header::{CONTENT_TYPE, HeaderValue, SERVER};
-use axum::http::{Response, StatusCode};
-use axum::response::IntoResponse;
-use axum::response::sse::{Event, KeepAlive, Sse};
 use bytes::Bytes;
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use http::header::{
+    ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, HeaderName, HeaderValue,
+    LOCATION, SERVER,
+};
+use http::{Method, Request, Response, StatusCode as SC};
+use http_body_util::{BodyExt, Limited};
+use hyper::body::{Body, Frame, Incoming, SizeHint};
 use log::warn;
 use prometheus_client::encoding::text::encode;
 use prometheus_client::metrics::counter::Counter;
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Sleep;
 
 use crate::metrics::{CodeLabel, Metrics};
-use crate::tasks::{FLAG_OK, Reply, ShutdownState, SseError, Task, flag_info};
+use crate::tasks::{FLAG_OK, Reply, ShutdownState, Task, flag_info};
 
 const SERVER_INFO: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
-const RESPONSE_SHUTDOWN: &[u8] = b"gracefully shutting down";
-const RESPONSE_TOO_LARGE: &[u8] = b"request body is too large";
-const RESPONSE_TOO_MANY: &[u8] = b"too many request: task queue is full";
+const RESP_SHUTDOWN: &[u8] = b"gracefully shutting down";
+const RESP_TOO_LARGE: &[u8] = b"request body is too large";
+const RESP_TOO_MANY: &[u8] = b"too many request: task queue is full";
+
+pub(crate) type ConnTimer = Arc<Mutex<Option<Pin<Box<Sleep>>>>>;
+
+pub(crate) enum RespBody {
+    Full(Option<Bytes>),
+    Stream(mpsc::Receiver<Bytes>),
+}
+
+impl Body for RespBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        match &mut *self {
+            Self::Full(b) => Poll::Ready(b.take().map(|d| Ok(Frame::data(d)))),
+            Self::Stream(rx) => rx.poll_recv(cx).map(|o| o.map(|d| Ok(Frame::data(d)))),
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Self::Full(Some(b)) => SizeHint::with_exact(b.len() as u64),
+            Self::Full(None) => SizeHint::with_exact(0),
+            Self::Stream(_) => SizeHint::default(),
+        }
+    }
+}
 
 pub(crate) struct RouteState {
     pub(crate) endpoint: String,
     pub(crate) mime: HeaderValue,
+    pub(crate) is_sse: bool,
     pub(crate) stages: &'static [Sender<Task>],
-    pub(crate) max_request_size: usize,
-    pub(crate) timeout: Duration,
-    pub(crate) shutdown: &'static ShutdownState,
     pub(crate) ok_counter: OnceLock<Counter>,
 }
 
 impl RouteState {
-    fn record_status(&self, status: StatusCode) {
+    fn inc(&self, st: SC) {
         let lbl = CodeLabel {
-            code: status.as_u16(),
+            code: st.as_u16(),
             endpoint: self.endpoint.clone(),
         };
-        if status == StatusCode::OK {
+        if st == SC::OK {
             self.ok_counter
                 .get_or_init(|| Metrics::global().throughput.get_or_create(&lbl).clone())
                 .inc();
@@ -62,167 +99,199 @@ impl RouteState {
     }
 }
 
-fn build_response(
-    status: StatusCode,
-    content: Bytes,
-    content_type: Option<HeaderValue>,
-) -> Response<Body> {
-    let mut resp = Response::new(Body::from(content));
-    *resp.status_mut() = status;
-    let h = resp.headers_mut();
-    h.insert(SERVER, HeaderValue::from_static(SERVER_INFO));
-    if let Some(ct) = content_type {
-        h.insert(CONTENT_TYPE, ct);
-    }
-    resp
+pub(crate) struct App {
+    pub(crate) routes: Vec<RouteState>,
+    pub(crate) max_req: usize,
+    pub(crate) timeout: Duration,
+    pub(crate) compression: bool,
+    pub(crate) meta: Option<Bytes>,
+    pub(crate) html: Option<Bytes>,
+    pub(crate) shutdown: ShutdownState,
 }
 
-pub(crate) async fn index(State(shutdown): State<&'static ShutdownState>) -> Response<Body> {
-    let (status, body) = if shutdown.is_shutdown() {
-        (StatusCode::SERVICE_UNAVAILABLE, RESPONSE_SHUTDOWN)
-    } else {
-        (StatusCode::OK, b"MOSEC service".as_slice())
-    };
-    build_response(
-        status,
-        Bytes::from_static(body),
-        Some(HeaderValue::from_static("text/plain; charset=utf-8")),
-    )
+fn resp(st: SC, body: impl Into<Bytes>, ct: Option<HeaderValue>) -> Response<RespBody> {
+    let mut r = Response::new(RespBody::Full(Some(body.into())));
+    *r.status_mut() = st;
+    r.headers_mut()
+        .insert(SERVER, HeaderValue::from_static(SERVER_INFO));
+    if let Some(ct) = ct {
+        r.headers_mut().insert(CONTENT_TYPE, ct);
+    }
+    r
 }
 
-pub(crate) async fn metrics(State(shutdown): State<&'static ShutdownState>) -> Response<Body> {
-    let m = Metrics::global();
-    m.remaining_task.set(shutdown.active() as i64);
-    let mut encoded = String::new();
-    encode(&mut encoded, &m.registry).unwrap();
-    build_response(
-        StatusCode::OK,
-        Bytes::from(encoded),
-        Some(HeaderValue::from_static(
-            "text/plain; version=0.0.4; charset=utf-8",
-        )),
-    )
+fn hdr(app: &App, req: &Request<Incoming>, name: HeaderName) -> Option<String> {
+    app.compression
+        .then(|| req.headers().get(name)?.to_str().ok().map(str::to_owned))
+        .flatten()
 }
 
-pub(crate) async fn inference(
-    State(route): State<&'static RouteState>,
-    body: Body,
-) -> Response<Body> {
-    if route.shutdown.is_shutdown() {
-        return build_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            Bytes::from_static(RESPONSE_SHUTDOWN),
-            None,
-        );
-    }
-    let Ok(data) = to_bytes(body, route.max_request_size).await else {
-        warn!("failed to read request body (too large)");
-        return build_response(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            Bytes::from_static(RESPONSE_TOO_LARGE),
-            None,
-        );
-    };
-    if data.is_empty() {
-        return build_response(
-            StatusCode::OK,
-            Bytes::from_static(b"no data provided"),
-            None,
-        );
-    }
-
-    let (guard, start, (tx, rx)) = (route.shutdown.enter(), Instant::now(), oneshot::channel());
-    let task = Task(data, 0, route.stages, Reply::Once(tx));
-    let (status, content) = if route.stages[0].try_send(task).is_err() {
-        warn!("task queue full");
-        (
-            StatusCode::TOO_MANY_REQUESTS,
-            Bytes::from_static(RESPONSE_TOO_MANY),
-        )
-    } else {
-        match tokio::time::timeout(route.timeout, rx).await {
-            Ok(Ok((flag, content))) => {
-                if flag & FLAG_OK != 0 {
-                    Metrics::global()
-                        .total_duration
-                        .observe(start.elapsed().as_secs_f64());
-                }
-                (flag_info(flag).0, content)
-            }
-            Ok(Err(_)) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Bytes::from_static(b"mosec unknown error"),
-            ),
-            Err(_) => {
-                warn!("inference timeout");
-                (
-                    StatusCode::REQUEST_TIMEOUT,
-                    Bytes::from_static(b"inference timeout"),
-                )
-            }
+pub(crate) async fn handle(
+    app: &'static App,
+    req: Request<Incoming>,
+    timer: ConnTimer,
+) -> Result<Response<RespBody>, Infallible> {
+    let ae = hdr(app, &req, ACCEPT_ENCODING);
+    let ct = |s| Some(HeaderValue::from_static(s));
+    let bs = Bytes::from_static;
+    let mut r = if *req.method() == Method::POST {
+        let p = req.uri().path();
+        let Some(rt) = app.routes.iter().find(|rt| rt.endpoint == p) else {
+            return Ok(resp(SC::NOT_FOUND, &b""[..], None));
+        };
+        if app.shutdown.is_shutdown() {
+            return Ok(resp(SC::SERVICE_UNAVAILABLE, RESP_SHUTDOWN, None));
         }
-    };
-    drop(guard);
-    route.record_status(status);
-    build_response(
-        status,
-        content,
-        (status == StatusCode::OK).then(|| route.mime.clone()),
-    )
-}
-
-pub(crate) async fn sse_inference(
-    State(route): State<&'static RouteState>,
-    body: Body,
-) -> Response<Body> {
-    if route.shutdown.is_shutdown() {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Bytes::from_static(RESPONSE_SHUTDOWN),
-        )
-            .into_response();
-    }
-    let Ok(data) = to_bytes(body, route.max_request_size).await else {
-        warn!("failed to read request body (too large)");
-        return build_response(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            Bytes::from_static(RESPONSE_TOO_LARGE),
-            None,
-        );
-    };
-    if data.is_empty() {
-        return (StatusCode::OK, Bytes::from_static(b"no data provided")).into_response();
-    }
-
-    let (tx, mut rx) = mpsc::channel(16);
-    if route.stages[0]
-        .try_send(Task(data, 0, route.stages, Reply::Sse(tx)))
-        .is_err()
-    {
-        route.record_status(StatusCode::TOO_MANY_REQUESTS);
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Bytes::from_static(RESPONSE_TOO_MANY),
-        )
-            .into_response();
-    }
-
-    let (guard, start) = (route.shutdown.enter(), Instant::now());
-    let deadline = tokio::time::Instant::now() + route.timeout;
-    let stream = async_stream::stream! {
-        let _guard = guard;
-        while let Ok(Some((msg, flag))) = tokio::time::timeout_at(deadline, rx.recv()).await {
-            let text = String::from_utf8_lossy(&msg);
-            yield if flag & FLAG_OK != 0 {
-                Ok::<Event, SseError>(Event::default().data(text))
-            } else {
-                Ok(Event::default().event("error").data(format!("{}: {text}", SseError(flag))))
+        let ce = hdr(app, &req, CONTENT_ENCODING);
+        let Ok(col) = Limited::new(req.into_body(), app.max_req).collect().await else {
+            warn!("request body too large");
+            return Ok(resp(SC::PAYLOAD_TOO_LARGE, RESP_TOO_LARGE, None));
+        };
+        let mut data = col.to_bytes();
+        if let Some(enc @ ("gzip" | "zstd")) = ce.as_deref() {
+            let (cap, mut out) = ((app.max_req + 1) as u64, Vec::new());
+            let res = match enc {
+                "gzip" => GzDecoder::new(&data[..]).take(cap).read_to_end(&mut out),
+                _ => zstd::stream::read::Decoder::new(&data[..])
+                    .and_then(|d| d.take(cap).read_to_end(&mut out)),
             };
+            if res.is_err() || out.len() > app.max_req {
+                return Ok(resp(SC::PAYLOAD_TOO_LARGE, RESP_TOO_LARGE, None));
+            }
+            data = out.into();
         }
-        Metrics::global().total_duration.observe(start.elapsed().as_secs_f64());
-        route.record_status(StatusCode::OK);
+        if data.is_empty() {
+            return Ok(resp(SC::OK, &b"no data provided"[..], None));
+        }
+        let (guard, start) = (app.shutdown.enter(), Instant::now());
+        if rt.is_sse {
+            let (tx, mut rx) = mpsc::channel(16);
+            let t = Task(data, 0, rt.stages, Reply::Sse(tx));
+            if rt.stages[0].try_send(t).is_err() {
+                drop(guard);
+                rt.inc(SC::TOO_MANY_REQUESTS);
+                return Ok(resp(SC::TOO_MANY_REQUESTS, RESP_TOO_MANY, None));
+            }
+            let ((otx, orx), dl) = (mpsc::channel(16), tokio::time::Instant::now() + app.timeout);
+            tokio::spawn(async move {
+                let (_g, mut ka) = (guard, tokio::time::interval(Duration::from_secs(3)));
+                ka.tick().await;
+                while let Ok(Some(frame)) = tokio::time::timeout_at(dl, async {
+                    tokio::select! {
+                        _ = ka.tick() => Some(bs(b": keep-alive\n\n")),
+                        item = rx.recv() => item.map(|(msg, f)| {
+                            let t = String::from_utf8_lossy(&msg);
+                            Bytes::from(if f & FLAG_OK != 0 {
+                                format!("data: {}\n\n", t.replace('\n', "\ndata: "))
+                            } else {
+                                format!("event: error\ndata: SSE inference error: {}: {t}\n\n", flag_info(f).1)
+                            })
+                        }),
+                    }
+                }).await {
+                    if otx.send(frame).await.is_err() {
+                        break;
+                    }
+                }
+                Metrics::global()
+                    .total_duration
+                    .observe(start.elapsed().as_secs_f64());
+                rt.inc(SC::OK);
+            });
+            let mut r = resp(SC::OK, &b""[..], ct("text/event-stream"));
+            *r.body_mut() = RespBody::Stream(orx);
+            r.headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            return Ok(r);
+        }
+        let (tx, mut rx) = oneshot::channel();
+        let t = Task(data, 0, rt.stages, Reply::Once(tx));
+        let (st, body) = if rt.stages[0].try_send(t).is_err() {
+            warn!("task queue full");
+            (SC::TOO_MANY_REQUESTS, bs(RESP_TOO_MANY))
+        } else {
+            // Reuse one lazily reset `Sleep` per connection to avoid Tokio's global timer mutex.
+            let dl = start + app.timeout;
+            let cached = timer.lock().unwrap().take();
+            let mut sleep = cached.unwrap_or_else(|| Box::pin(tokio::time::sleep(app.timeout)));
+            let res = loop {
+                tokio::select! {
+                    biased;
+                    r = &mut rx => break Ok(r),
+                    _ = &mut sleep => {
+                        if Instant::now() >= dl { break Err(()); }
+                        sleep.as_mut().reset(tokio::time::Instant::from_std(dl));
+                    }
+                }
+            };
+            timer.lock().unwrap().get_or_insert(sleep);
+            match res {
+                Ok(Ok((f, b))) => {
+                    if f & FLAG_OK != 0 {
+                        Metrics::global()
+                            .total_duration
+                            .observe(start.elapsed().as_secs_f64());
+                    }
+                    (flag_info(f).0, b)
+                }
+                Ok(Err(_)) => (SC::INTERNAL_SERVER_ERROR, bs(b"mosec unknown error")),
+                Err(()) => {
+                    warn!("inference timeout");
+                    (SC::REQUEST_TIMEOUT, bs(b"inference timeout"))
+                }
+            }
+        };
+        drop(guard);
+        rt.inc(st);
+        resp(st, body, (st == SC::OK).then(|| rt.mime.clone()))
+    } else if *req.method() == Method::GET {
+        let txt = ct("text/plain; charset=utf-8");
+        match req.uri().path() {
+            "/" if app.shutdown.is_shutdown() => resp(SC::SERVICE_UNAVAILABLE, RESP_SHUTDOWN, txt),
+            "/" => resp(SC::OK, &b"MOSEC service"[..], txt),
+            "/metrics" => {
+                let m = Metrics::global();
+                m.remaining_task.set(app.shutdown.active() as i64);
+                let mut out = String::new();
+                encode(&mut out, &m.registry).unwrap();
+                resp(SC::OK, out, ct("text/plain; version=0.0.4; charset=utf-8"))
+            }
+            "/openapi/metadata.json" if app.meta.is_some() => {
+                resp(SC::OK, app.meta.clone().unwrap(), ct("application/json"))
+            }
+            "/openapi/swagger/" if app.html.is_some() => resp(
+                SC::OK,
+                app.html.clone().unwrap(),
+                ct("text/html; charset=utf-8"),
+            ),
+            "/openapi/swagger" => {
+                let mut r = resp(SC::TEMPORARY_REDIRECT, &b""[..], None);
+                r.headers_mut()
+                    .insert(LOCATION, HeaderValue::from_static("/openapi/swagger/"));
+                r
+            }
+            _ => resp(SC::NOT_FOUND, &b""[..], None),
+        }
+    } else {
+        resp(SC::METHOD_NOT_ALLOWED, &b""[..], None)
     };
-    Sse::new(stream)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(3)))
-        .into_response()
+    if let (Some(ae), RespBody::Full(Some(b))) = (ae.as_deref(), r.body()) {
+        let out = if ae.contains("zstd") {
+            zstd::bulk::compress(b, 0).ok().map(|c| (c, "zstd"))
+        } else if ae.contains("gzip") {
+            let mut e = GzEncoder::new(Vec::new(), Compression::default());
+            e.write_all(b)
+                .and_then(|_| e.finish())
+                .ok()
+                .map(|c| (c, "gzip"))
+        } else {
+            None
+        };
+        if let Some((c, enc)) = out {
+            *r.body_mut() = RespBody::Full(Some(c.into()));
+            r.headers_mut()
+                .insert(CONTENT_ENCODING, HeaderValue::from_static(enc));
+        }
+    }
+    Ok(r)
 }

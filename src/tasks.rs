@@ -12,14 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::fmt;
 #[cfg(not(mosec_loom))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_channel::{Sender, TrySendError};
-use axum::http::StatusCode;
 use bytes::Bytes;
+use http::StatusCode;
 use log::error;
 #[cfg(mosec_loom)]
 use loom::sync::atomic::{AtomicUsize, Ordering};
@@ -48,17 +47,6 @@ pub(crate) const fn flag_info(flag: u16) -> (StatusCode, &'static str) {
         )
     }
 }
-
-#[derive(Debug)]
-pub(crate) struct SseError(pub(crate) u16);
-
-impl fmt::Display for SseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "SSE inference error: {}", flag_info(self.0).1)
-    }
-}
-
-impl std::error::Error for SseError {}
 
 pub(crate) enum Reply {
     Once(oneshot::Sender<(u16, Bytes)>),
