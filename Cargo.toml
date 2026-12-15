@@ -54,8 +54,7 @@ tower-http = { version = "0.7.0", features = [
   "fs",
 ] }
 log = { version = "0.4.28", features = ["kv"] }
-logforth = { version = "0.32.0", features = ["starter-log", "serde"] }
-logforth-core = "0.6.0"
+logforth = { version = "0.33.0", features = ["starter-log", "serde"] }
 jiff = "1.1.1"
 
 [dev-dependencies]
