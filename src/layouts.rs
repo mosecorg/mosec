@@ -1,9 +1,11 @@
-use logforth::diagnostic::Diagnostic;
+use std::io::Write;
+
+use logforth::context::Context;
+use logforth::error::Error;
 use logforth::kv::{KeyView, ValueView, Visitor};
 use logforth::layout::text::anstyle::{AnsiColor, Color, Style};
 use logforth::layout::text::color;
 use logforth::record::{Level, Record};
-use logforth_core::error::Error;
 use serde::Serialize;
 use serde_json::Map;
 
@@ -11,13 +13,9 @@ use serde_json::Map;
 pub(crate) struct ColoredLayout;
 
 impl logforth::layout::Layout for ColoredLayout {
-    fn format(
-        &self,
-        record: &Record,
-        diags: &dyn Diagnostic,
-        buf: &mut Vec<u8>,
-    ) -> Result<(), Error> {
-        let ts = jiff::Timestamp::try_from(record.time()).unwrap();
+    fn format(&self, record: &Record, ctx: &dyn Context, buf: &mut Vec<u8>) -> Result<(), Error> {
+        let ts = jiff::Timestamp::try_from(record.time())
+            .map_err(|err| Error::new("invalid record timestamp").with_source(err))?;
         let color = match record.level() {
             Level::Fatal | Level::Fatal2 | Level::Fatal3 | Level::Fatal4 => AnsiColor::BrightRed,
             Level::Error | Level::Error2 | Level::Error3 | Level::Error4 => AnsiColor::Red,
@@ -33,34 +31,35 @@ impl logforth::layout::Layout for ColoredLayout {
         };
         let target = record.module_path().unwrap_or_default();
         let line = record.line().unwrap_or_default();
-        let message = record.payload();
+        let level = record.level().name();
 
-        struct KvWriter(String);
+        fn format_error(err: std::io::Error) -> Error {
+            Error::new("failed to format log record").with_source(err)
+        }
 
-        impl Visitor for KvWriter {
+        write!(buf, "{ts:.6} {style}{level:>6}{style:#} {target}:{line}").map_err(format_error)?;
+        if let Some(message) = record.message() {
+            write!(buf, " {message}").map_err(format_error)?;
+        }
+
+        struct KvWriter<'a>(&'a mut Vec<u8>);
+
+        impl Visitor for KvWriter<'_> {
             fn visit(&mut self, key: KeyView, value: ValueView) -> Result<(), Error> {
-                use std::fmt::Write;
                 match value {
                     ValueView::BorrowedStr(value) | ValueView::StaticStr(value) => {
-                        write!(&mut self.0, " {key}={value:?}").unwrap()
+                        write!(self.0, " {key}={value:?}")
                     }
-                    ValueView::Debug(_) => {
-                        write!(&mut self.0, " {key}={:?}", value.to_string()).unwrap()
-                    }
-                    _ => write!(&mut self.0, " {key}={value}").unwrap(),
+                    ValueView::Debug(_) => write!(self.0, " {key}={:?}", value.to_string()),
+                    _ => write!(self.0, " {key}={value}"),
                 }
-                Ok(())
+                .map_err(format_error)
             }
         }
 
-        let level = record.level().name();
-        let mut visitor = KvWriter(format!(
-            "{ts:.6} {style}{level:>6}{style:#} {target}:{line} {message}"
-        ));
+        let mut visitor = KvWriter(buf);
         record.key_values().visit(&mut visitor)?;
-        diags.visit(&mut visitor)?;
-
-        buf.extend_from_slice(visitor.0.as_bytes());
+        ctx.visit(&mut visitor)?;
         Ok(())
     }
 }
@@ -69,13 +68,9 @@ impl logforth::layout::Layout for ColoredLayout {
 pub(crate) struct JsonLayout;
 
 impl logforth::layout::Layout for JsonLayout {
-    fn format(
-        &self,
-        record: &Record,
-        diags: &dyn Diagnostic,
-        buf: &mut Vec<u8>,
-    ) -> Result<(), Error> {
-        let ts = jiff::Timestamp::try_from(record.time()).unwrap();
+    fn format(&self, record: &Record, ctx: &dyn Context, buf: &mut Vec<u8>) -> Result<(), Error> {
+        let ts = jiff::Timestamp::try_from(record.time())
+            .map_err(|err| Error::new("invalid record timestamp").with_source(err))?;
 
         struct FieldsVisitor(Map<String, serde_json::Value>);
 
@@ -91,11 +86,13 @@ impl logforth::layout::Layout for JsonLayout {
         }
 
         let mut visitor = FieldsVisitor(Map::new());
-        visitor
-            .0
-            .insert("message".to_string(), record.payload().to_string().into());
+        if let Some(message) = record.message() {
+            visitor
+                .0
+                .insert("message".to_string(), message.to_string().into());
+        }
         record.key_values().visit(&mut visitor)?;
-        diags.visit(&mut visitor)?;
+        ctx.visit(&mut visitor)?;
 
         #[derive(Debug, Clone, Serialize)]
         struct RecordLine<'a> {
