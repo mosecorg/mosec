@@ -191,8 +191,11 @@ async fn read_message(
     states: &mut Vec<u16>,
 ) -> Result<(), io::Error> {
     async fn fill(s: &mut UnixStream, b: &mut BytesMut, need: usize) -> io::Result<()> {
-        while b.len() < need {
+        // Reuse the tail even when earlier payloads still share the allocation.
+        if b.capacity() < need {
             b.reserve((need - b.len()).max(BUF_CAP));
+        }
+        while b.len() < need {
             if s.read_buf(b).await? == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
@@ -263,7 +266,9 @@ async fn get_batch(
         ids.push(id);
     }
     if ids.len() < batch_size && !wait_time.is_zero() {
-        let _ = tokio::time::timeout(wait_time, async {
+        // The wait budget starts with the first task, before draining the queue.
+        let deadline = tokio::time::Instant::from_std(start_time) + wait_time;
+        let _ = tokio::time::timeout_at(deadline, async {
             while ids.len() < batch_size
                 && let Ok(id) = receiver.recv().await
             {
@@ -338,6 +343,44 @@ mod tests {
         ids.clear();
         get_batch(&receiver, 1, &mut ids, wait).await.unwrap();
         assert_eq!(ids, vec![0]);
+    }
+
+    #[tokio::test]
+    async fn read_reuses_tail_with_outstanding_payloads() {
+        let (mut writer, mut reader) = UnixStream::pair().unwrap();
+        let mut buf = BytesMut::with_capacity(BUF_CAP);
+        let mut retained = Vec::new();
+        for value in 0..16u8 {
+            // Write separately so every frame requires a socket refill.
+            let mut frame = BytesMut::new();
+            frame.put_u16(BIT_STATUS_STREAM_EVENT);
+            frame.put_u16(1);
+            frame.put_u32(1);
+            frame.put_u16(0);
+            frame.put_u32(1);
+            frame.put_u8(value);
+            writer.write_all(&frame).await.unwrap();
+
+            let capacity = buf.capacity();
+            let mut code = TaskCode::InternalError;
+            let mut data = Vec::new();
+            read_message(
+                &mut reader,
+                &mut buf,
+                &mut code,
+                &mut Vec::new(),
+                &mut data,
+                &mut Vec::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(code, TaskCode::StreamEvent);
+            assert_eq!(buf.capacity(), capacity - frame.len());
+            retained.extend(data);
+        }
+        for (value, payload) in retained.iter().enumerate() {
+            assert_eq!(payload[..], [value as u8]);
+        }
     }
 
     #[tokio::test]
