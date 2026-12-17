@@ -26,7 +26,7 @@ use std::env;
 use std::fs::read_to_string;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
@@ -45,7 +45,7 @@ use tower_http::services::ServeFile;
 
 use crate::config::Config;
 use crate::layouts::{ColoredLayout, JsonLayout};
-use crate::metrics::{METRICS, Metrics};
+use crate::metrics::{CodeLabel, METRICS, Metrics};
 use crate::protocol::communicate;
 use crate::routes::{RouteState, index, inference, metrics, sse_inference};
 use crate::tasks::{ShutdownState, Task};
@@ -120,9 +120,8 @@ async fn run(conf: &Config, config_dir: &Path) {
             .iter()
             .map(|w| senders[w.as_str()].clone())
             .collect();
-        let s: &'static str = Box::leak(route.mime.clone().into_boxed_str());
-        let ok = HeaderValue::from_str(s).is_ok();
-        let mime = HeaderValue::from_static(if ok { s } else { "application/json" });
+        let mime = HeaderValue::from_str(&route.mime)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/json"));
         let state: &'static RouteState = Box::leak(Box::new(RouteState {
             endpoint: route.endpoint.clone(),
             mime,
@@ -130,7 +129,13 @@ async fn run(conf: &Config, config_dir: &Path) {
             max_request_size: conf.max_request_size,
             timeout,
             shutdown,
-            ok_counter: OnceLock::new(),
+            ok_counter: Metrics::global()
+                .throughput
+                .get_or_create(&CodeLabel {
+                    code: 200,
+                    endpoint: route.endpoint.clone(),
+                })
+                .clone(),
         }));
         let handler = if route.is_sse {
             post(sse_inference).with_state(state)

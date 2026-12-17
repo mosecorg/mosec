@@ -22,6 +22,17 @@ There are a few terms used in `mosec`.
 
 ## FAQs
 
+### How much memory can a queue use?
+
+`--capacity` limits the number of queued requests **per stage**, not their total bytes.
+For example, 128 queued images of 5 MiB each hold 640 MiB of payloads, before
+accounting for in-flight batches and socket buffers. `--max-request-size` limits
+HTTP inputs, not intermediate results, which can be larger after decoding.
+
+A timed-out request can retain its payload until a worker drains it from the queue.
+For large images, size `--capacity` using the serialized payload sizes at each
+stage and leave room for in-flight batches and worker memory.
+
 ### How to raise an exception?
 
 Use the `raise` keyword with [mosec.errors](mosec.errors). Raising other exceptions will be treated as an "500 Internal Server Error".

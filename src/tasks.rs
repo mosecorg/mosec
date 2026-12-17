@@ -62,7 +62,19 @@ impl std::error::Error for SseError {}
 
 pub(crate) enum Reply {
     Once(oneshot::Sender<(u16, Bytes)>),
-    Sse(mpsc::Sender<(Bytes, u16)>),
+    Sse(mpsc::Sender<(Bytes, u16)>, tokio::time::Instant),
+}
+
+impl Reply {
+    pub(crate) async fn send_event(&self, data: Bytes, flag: u16) {
+        // A stalled HTTP consumer must not block the worker past the request deadline.
+        if let Self::Sse(tx, deadline) = self
+            && tokio::time::Instant::now() < *deadline
+            && let Err(mpsc::error::TrySendError::Full(event)) = tx.try_send((data, flag))
+        {
+            let _ = tokio::time::timeout_at(*deadline, tx.send(event)).await;
+        }
+    }
 }
 
 pub(crate) struct Task(
@@ -76,7 +88,7 @@ impl Task {
     pub(crate) fn is_closed(&self) -> bool {
         match &self.3 {
             Reply::Once(tx) => tx.is_closed(),
-            Reply::Sse(tx) => tx.is_closed(),
+            Reply::Sse(tx, deadline) => tx.is_closed() || tokio::time::Instant::now() >= *deadline,
         }
     }
 
@@ -99,8 +111,8 @@ impl Task {
         }
         match self.3 {
             Reply::Once(tx) => drop(tx.send((flag, data))),
-            Reply::Sse(tx) if flag & FLAG_OK == 0 => drop(tx.send((data, flag)).await),
-            Reply::Sse(_) => {}
+            reply if flag & FLAG_OK == 0 => reply.send_event(data, flag).await,
+            _ => {}
         }
     }
 }
@@ -121,9 +133,21 @@ impl ShutdownState {
         self.0.load(Ordering::Relaxed) & !SHUTDOWN_BIT
     }
 
-    pub(crate) fn enter(&'static self) -> TaskGuard {
-        self.0.fetch_add(1, Ordering::AcqRel);
-        TaskGuard(self)
+    pub(crate) fn try_enter(&self) -> Option<TaskGuard<'_>> {
+        // Admission and shutdown must be ordered by the same atomic transition.
+        let mut state = self.0.load(Ordering::Acquire);
+        while state & SHUTDOWN_BIT == 0 {
+            match self.0.compare_exchange_weak(
+                state,
+                state + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(TaskGuard(self)),
+                Err(current) => state = current,
+            }
+        }
+        None
     }
 
     pub(crate) async fn shutdown(&self, timeout: Duration) {
@@ -148,9 +172,9 @@ impl ShutdownState {
     }
 }
 
-pub(crate) struct TaskGuard(&'static ShutdownState);
+pub(crate) struct TaskGuard<'a>(&'a ShutdownState);
 
-impl Drop for TaskGuard {
+impl Drop for TaskGuard<'_> {
     fn drop(&mut self) {
         if self.0.0.fetch_sub(1, Ordering::AcqRel) == (SHUTDOWN_BIT | 1) {
             self.0.1.notify_waiters();
@@ -176,10 +200,11 @@ mod tests {
         assert_eq!(rrx.await.unwrap(), (FLAG_OK, Bytes::from_static(b"out")));
 
         let sd: &_ = Box::leak(Box::new(ShutdownState::new()));
-        let g = sd.enter();
+        let g = sd.try_enter().unwrap();
         let h = tokio::spawn(async move { sd.shutdown(Duration::from_millis(200)).await });
         tokio::time::sleep(Duration::from_millis(5)).await;
         assert!(sd.is_shutdown());
+        assert!(sd.try_enter().is_none());
         drop(g);
         h.await.unwrap();
         assert_eq!(sd.active(), 0);
@@ -193,6 +218,21 @@ mod loom_tests {
     use loom::{model, thread};
 
     use super::*;
+
+    #[test]
+    fn loom_admission_races_shutdown() {
+        model(|| {
+            let state = LArc::new(ShutdownState::new());
+            let other = state.clone();
+            let shutdown = thread::spawn(move || other.0.fetch_or(SHUTDOWN_BIT, Ordering::AcqRel));
+            let guard = state.try_enter();
+            let active_at_shutdown = shutdown.join().unwrap();
+            assert_eq!(active_at_shutdown, usize::from(guard.is_some()));
+            assert!(state.try_enter().is_none());
+            drop(guard);
+            assert_eq!(state.active(), 0);
+        });
+    }
 
     #[test]
     fn loom_shutdown_never_misses_last_guard_drop() {

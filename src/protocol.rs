@@ -24,7 +24,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Barrier;
 
 use crate::metrics::{Metrics, StageConnectionLabel};
-use crate::tasks::{FLAG_OK, FLAG_SSE, Reply, Task};
+use crate::tasks::{FLAG_OK, FLAG_SSE, Task};
 
 const BUF_CAP: usize = 64 * 1024;
 
@@ -70,13 +70,16 @@ pub(crate) async fn communicate(
                 if let (Some(t), Some(h)) = (bt, &bd_h) {
                     h.observe(t.elapsed().as_secs_f64());
                 }
+                if batch.is_empty() {
+                    continue;
+                }
                 let start = Instant::now();
                 if let Some(h) = &bs_h {
                     h.observe(batch.len() as f64);
                 }
                 let base = next_id;
                 next_id = next_id.wrapping_add(batch.len() as u32);
-                if let Err(err) = send_message(&mut stream, &mut wbuf, base, &batch).await {
+                if let Err(err) = send_message(&mut stream, &mut wbuf, base, &mut batch).await {
                     error!(err:%, stage:%, cid:%; "socket send message error");
                     for t in batch.drain(..).filter(|t| !t.is_closed()) {
                         let _ = t.2[t.1 as usize].send(t).await;
@@ -91,10 +94,8 @@ pub(crate) async fn communicate(
                     };
                     if flag & FLAG_SSE != 0 {
                         for (id, p) in frames.drain(..) {
-                            if let Some(Task(_, _, _, Reply::Sse(tx))) =
-                                batch.get(id.wrapping_sub(base) as usize)
-                            {
-                                let _ = tx.send((p, FLAG_OK)).await;
+                            if let Some(task) = batch.get(id.wrapping_sub(base) as usize) {
+                                task.3.send_event(p, FLAG_OK).await;
                             }
                         }
                         continue;
@@ -155,6 +156,8 @@ async fn get_batch(
         })
         .await;
     }
+    // Earlier arrivals may have timed out while we waited for the rest of the batch.
+    out.retain(|task| !task.is_closed());
     debug!("batch size: {}/{}", out.len(), lim);
     Ok(Some(start))
 }
@@ -163,7 +166,7 @@ async fn send_message(
     s: &mut UnixStream,
     b: &mut BytesMut,
     base: u32,
-    batch: &[Task],
+    batch: &mut [Task],
 ) -> io::Result<()> {
     b.clear();
     b.reserve(4 + batch.len() * 10 + batch.iter().map(|t| t.0.len()).sum::<usize>());
@@ -175,7 +178,13 @@ async fn send_message(
         b.put_u32(t.0.len() as u32);
         b.extend_from_slice(&t.0);
     }
-    s.write_all(b).await
+    s.write_all(b).await?;
+    // Failed writes are retried with the original input. After success only routing
+    // and reply metadata are needed while the worker runs inference.
+    for task in batch {
+        task.0 = Bytes::new();
+    }
+    Ok(())
 }
 
 async fn read_message(
@@ -217,6 +226,48 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+    use crate::tasks::Reply;
+
+    #[tokio::test]
+    async fn cancelled_while_batching() {
+        let (tx, rx) = async_channel::bounded(1);
+        let (reply, client) = oneshot::channel();
+        tx.try_send(Task(Bytes::new(), 0, &[], Reply::Once(reply)))
+            .unwrap();
+        let mut batch = Vec::new();
+        let (result, ()) = tokio::join!(
+            biased;
+            get_batch(&rx, 2, Duration::from_secs(1), &mut batch),
+            async {
+                assert!(rx.is_empty());
+                drop(client);
+                tx.close();
+            }
+        );
+        result.unwrap();
+        assert!(batch.is_empty());
+    }
+
+    #[tokio::test]
+    async fn release_inputs_only_after_successful_write() {
+        let (mut writer, reader) = UnixStream::pair().unwrap();
+        drop(reader);
+        let (reply, _client) = oneshot::channel();
+        let input = Bytes::from_static(b"image");
+        let mut batch = [Task(input.clone(), 0, &[], Reply::Once(reply))];
+        let mut buf = BytesMut::new();
+        assert!(
+            send_message(&mut writer, &mut buf, 0, &mut batch)
+                .await
+                .is_err()
+        );
+        assert_eq!(batch[0].0, input);
+        let (mut writer, _reader) = UnixStream::pair().unwrap();
+        send_message(&mut writer, &mut buf, 0, &mut batch)
+            .await
+            .unwrap();
+        assert!(batch[0].0.is_empty());
+    }
 
     #[tokio::test]
     async fn read_reuses_tail_with_outstanding_payloads() {
@@ -270,8 +321,8 @@ mod tests {
         let ln = UnixListener::bind(&path).unwrap();
         tokio::spawn(async move {
             let (mut s, _) = ln.accept().await.unwrap();
-            let b = [mk(b"hi").0, mk(b"ok").0];
-            send_message(&mut s, &mut BytesMut::new(), 10, &b)
+            let mut b = [mk(b"hi").0, mk(b"ok").0];
+            send_message(&mut s, &mut BytesMut::new(), 10, &mut b)
                 .await
                 .unwrap();
         });

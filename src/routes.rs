@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use async_channel::Sender;
@@ -43,22 +42,22 @@ pub(crate) struct RouteState {
     pub(crate) max_request_size: usize,
     pub(crate) timeout: Duration,
     pub(crate) shutdown: &'static ShutdownState,
-    pub(crate) ok_counter: OnceLock<Counter>,
+    pub(crate) ok_counter: Counter,
 }
 
 impl RouteState {
     fn record_status(&self, status: StatusCode) {
-        let lbl = CodeLabel {
-            code: status.as_u16(),
-            endpoint: self.endpoint.clone(),
-        };
         if status == StatusCode::OK {
-            self.ok_counter
-                .get_or_init(|| Metrics::global().throughput.get_or_create(&lbl).clone())
-                .inc();
-        } else {
-            Metrics::global().throughput.get_or_create(&lbl).inc();
+            self.ok_counter.inc();
+            return;
         }
+        Metrics::global()
+            .throughput
+            .get_or_create(&CodeLabel {
+                code: status.as_u16(),
+                endpoint: self.endpoint.clone(),
+            })
+            .inc();
     }
 }
 
@@ -131,7 +130,14 @@ pub(crate) async fn inference(
         );
     }
 
-    let (guard, start, (tx, rx)) = (route.shutdown.enter(), Instant::now(), oneshot::channel());
+    let Some(guard) = route.shutdown.try_enter() else {
+        return build_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Bytes::from_static(RESPONSE_SHUTDOWN),
+            None,
+        );
+    };
+    let (start, (tx, rx)) = (Instant::now(), oneshot::channel());
     let task = Task(data, 0, route.stages, Reply::Once(tx));
     let (status, content) = if route.stages[0].try_send(task).is_err() {
         warn!("task queue full");
@@ -194,9 +200,18 @@ pub(crate) async fn sse_inference(
         return (StatusCode::OK, Bytes::from_static(b"no data provided")).into_response();
     }
 
+    let Some(guard) = route.shutdown.try_enter() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Bytes::from_static(RESPONSE_SHUTDOWN),
+        )
+            .into_response();
+    };
+    let start = Instant::now();
+    let deadline = tokio::time::Instant::from_std(start) + route.timeout;
     let (tx, mut rx) = mpsc::channel(16);
     if route.stages[0]
-        .try_send(Task(data, 0, route.stages, Reply::Sse(tx)))
+        .try_send(Task(data, 0, route.stages, Reply::Sse(tx, deadline)))
         .is_err()
     {
         route.record_status(StatusCode::TOO_MANY_REQUESTS);
@@ -207,11 +222,24 @@ pub(crate) async fn sse_inference(
             .into_response();
     }
 
-    let (guard, start) = (route.shutdown.enter(), Instant::now());
-    let deadline = tokio::time::Instant::now() + route.timeout;
+    // Body polling may stop indefinitely under HTTP backpressure. End accounting
+    // on body completion, disconnect (including before first poll), or timeout.
+    let (done, finished) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout_at(deadline, finished).await;
+        Metrics::global()
+            .total_duration
+            .observe(start.elapsed().as_secs_f64());
+        route.record_status(StatusCode::OK);
+        drop(guard);
+    });
     let stream = async_stream::stream! {
-        let _guard = guard;
+        let _done = done;
         while let Ok(Some((msg, flag))) = tokio::time::timeout_at(deadline, rx.recv()).await {
+            // Tokio may return a ready item even after the deadline has elapsed.
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
             let text = String::from_utf8_lossy(&msg);
             yield if flag & FLAG_OK != 0 {
                 Ok::<Event, SseError>(Event::default().data(text))
@@ -219,10 +247,56 @@ pub(crate) async fn sse_inference(
                 Ok(Event::default().event("error").data(format!("{}: {text}", SseError(flag))))
             };
         }
-        Metrics::global().total_duration.observe(start.elapsed().as_secs_f64());
-        route.record_status(StatusCode::OK);
     };
     Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(3)))
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metrics::METRICS;
+
+    #[tokio::test]
+    async fn unpolled_sse_releases_guard_on_disconnect_or_deadline() {
+        METRICS.get_or_init(|| Metrics::init_with_namespace("test", 1000));
+        let (tx, rx) = async_channel::bounded(1);
+        let route: &'static RouteState = Box::leak(Box::new(RouteState {
+            endpoint: "/stream".into(),
+            mime: HeaderValue::from_static("text/event-stream"),
+            stages: Box::leak(Box::new([tx])),
+            max_request_size: 1024,
+            timeout: Duration::from_millis(50),
+            shutdown: Box::leak(Box::new(ShutdownState::new())),
+            ok_counter: Counter::default(),
+        }));
+        let response = sse_inference(State(route), Body::from("first")).await;
+        let first = rx.try_recv().unwrap();
+        drop(response);
+        assert!(first.is_closed());
+        let response = sse_inference(State(route), Body::from("second")).await;
+        let task = rx.try_recv().unwrap();
+        for _ in 0..16 {
+            task.3
+                .send_event(Bytes::from_static(b"event"), FLAG_OK)
+                .await;
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            task.3.send_event(Bytes::new(), FLAG_OK).await;
+            while route.shutdown.active() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(task.is_closed());
+        assert_eq!(route.ok_counter.get(), 2);
+        assert!(
+            to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
 }
