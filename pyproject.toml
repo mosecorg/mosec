@@ -118,7 +118,7 @@ doc = [
 ]
 dev = [
   "httpx-sse==0.4.3",
-  "httpx[http2]==0.28.1",
+  "httpx[http2]==0.29.0",
   "maturin>=1.8,<=1.16.0",
   "mypy>=1.15,<3.0",
   "prek>=0.1.2",
